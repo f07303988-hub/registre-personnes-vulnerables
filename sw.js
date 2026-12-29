@@ -13,7 +13,7 @@
  * IMPORTANT : incrémenter CACHE_VERSION à chaque nouvelle version livrée de l'application.
  * C'est ce qui force le navigateur à abandonner proprement l'ancien cache.
  */
-const CACHE_VERSION = 'rpv-v51';
+const CACHE_VERSION = 'rpv-v52';
 const CACHE_NAME = `registre-pv-${CACHE_VERSION}`;
 
 const CORE_ASSETS = [
@@ -22,6 +22,9 @@ const CORE_ASSETS = [
   './manifest.json',
   './icon-192.png',
   './icon-512.png',
+  './leaflet.min.css',
+  './leaflet.min.js',
+  './xlsx.full.min.js',
 ];
 
 self.addEventListener('install', (event) => {
