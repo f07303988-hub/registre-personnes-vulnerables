@@ -219,7 +219,7 @@
     font-size:1.05rem; cursor:pointer; flex-shrink:0;}
 
   @media print{
-    header.appbar, nav.tabs, .no-print{display:none !important;}
+    header.appbar, nav.tabs, .no-print, #toast, .toast{display:none !important;}
     body{padding:0; background:#fff;}
     /* Neutralise le blocage du défilement (position:fixed + décalage négatif appliqué en JS pendant qu'une
        fenêtre est ouverte, contre un bug clavier iOS) : laissé actif, ce décalage pousse tout le contenu à
@@ -322,7 +322,7 @@ function isValidEmail(v){ return !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v); }
 
 /* ===================== CRYPTO HELPERS ===================== */
 /* ===================== VERSION & MIGRATION ===================== */
-const APP_VERSION = '3.9.0';
+const APP_VERSION = '3.10.0';
 const APP_VERSION_DATE = '2026-12-29';
 /* Blason de la commune de Pasly, intégré en image embarquée (aucune dépendance réseau,
    cohérent avec le fonctionnement hors ligne de l'application). */
@@ -374,6 +374,16 @@ const MIGRATIONS = [
       return e;
     });
     if(count>0) state.__migrationNotes = [...(state.__migrationNotes||[]), `${count} fiche(s) importée(s) : sexe à compléter (3.9.0)`];
+    return state;
+  }},
+  { to: '3.10.0', migrate(state){
+    // Décret n° 2026-590 : la fiche n'est plus conservée après la radiation ou le décès. L'ancien réglage
+    // (aucune alerte, 1, 3 ou 5 ans) devient 30 jours. Aucun effacement n'est automatique.
+    const c = state.config || (state.config = {});
+    if(![15,30,60,90].includes(c.retentionRadiationJours)){
+      c.retentionRadiationJours = 30;
+      state.__migrationNotes = [...(state.__migrationNotes||[]), 'délai avant effacement des fiches radiées : 30 jours (3.10.0)'];
+    }
     return state;
   }},
 ];
@@ -481,7 +491,8 @@ function defaultConfig(){
     prefectureNom:'', prefectureEmail:'',
     communeNom:'', communeAdresse:'', communeTel:'', communeEmail:'',
     responsableNom:'', dpoEmail:'', verrouillageMinutes:3,
-    retentionRadiationJours:null, // politique de purge des fiches radiées — non définie tant que l'administrateur ne l'a pas fixée
+    retentionRadiationJours:30, // délai avant proposition d'effacement d'une fiche radiée (jamais automatique)
+    departementNom:'', carsatNom:'',
     pointDepartLabel:'Mairie', pointDepartLat:null, pointDepartLng:null,
     tempsParVisiteMinutes: 15,
     rappelSauvegardeJours: 30,
@@ -750,7 +761,7 @@ async function lockApp(reason){
     await persist();
   }
   dekKey = null; currentUser = null; currentRole = null;
-  registreSearch = ''; registreFilter = null; alerteFilter = null; tourneeDraft = null;
+  registreSearch = ''; registreFilter = null; alerteFilter = null; tourneeDraft = null; trImport = null; courriersOuverts = [];
   appState = defaultState();
   document.getElementById('mainContent').innerHTML = '';
   renderLock();
@@ -828,8 +839,10 @@ function renderAccueil(){
   const aReexaminer = isAdmin() ? getFichesAReexaminer().length : 0;
   const qualiteAVerifier = appState.entries.filter(e=>e.statut==='inscrit' && e.qualite==='a_verifier').length;
   const sansCleSecours = (isAdmin() && !getRecoveryInfo()) ? 1 : 0;
+  const courriers = courriersAEnvoyer(), courriersRetard = courriers.filter(courrierEnRetard).length;
+  const nbEcarts = appState.entries.filter(e=>e.statut!=='radiee' && (e.ecarts||[]).length).length;
   const sauvegardeMsg = isAdmin() ? rappelSauvegarde() : null;
-  const aTraiterTotal = counts.danger + enAttente.length + tourneeInterventions + aReexaminer + qualiteAVerifier + sansCleSecours + (sauvegardeMsg?1:0);
+  const aTraiterTotal = counts.danger + enAttente.length + tourneeInterventions + aReexaminer + qualiteAVerifier + sansCleSecours + (sauvegardeMsg?1:0) + courriers.length + nbEcarts;
 
   document.getElementById('mainContent').innerHTML = `
     <div class="dash-tile" style="border-left:4px solid var(--danger);">
@@ -839,7 +852,9 @@ function renderAccueil(){
         ${enAttente.length? `<p>📝 ${enAttente.length} demande(s) en attente d'accusé de réception</p>` : ''}
         ${qualiteAVerifier? `<p>⚠️ ${qualiteAVerifier} fiche(s) avec qualité d'inscription à vérifier (import)</p>` : ''}
         ${tourneeInterventions? `<p>🚑 ${tourneeInterventions} intervention(s) à suivre suite à une visite</p>` : ''}
-        ${aReexaminer? `<p>🗄️ ${aReexaminer} fiche(s) radiée(s) à réexaminer (Réglages)</p>` : ''}
+        ${courriers.length? `<p>✉️ ${courriers.length} courrier(s) de confirmation à envoyer${courriersRetard? ` — <strong>${courriersRetard} au-delà d'un mois</strong>`:''}</p><button class="btn btn-primary btn-sm no-print" onclick="openCourriers()">Préparer les courriers</button>` : ''}
+        ${nbEcarts? `<p>🔍 ${nbEcarts} fiche(s) différente(s) de la liste reçue (Registre › « Différences à vérifier »)</p>` : ''}
+        ${aReexaminer? `<p>🗄️ ${aReexaminer} fiche(s) radiée(s) à effacer</p><button class="btn btn-ghost btn-sm no-print" onclick="openEffacementModal()">Voir les fiches à effacer</button>` : ''}
         ${sauvegardeMsg? `<p>💾 ${esc(sauvegardeMsg)}</p><button class="btn btn-primary btn-sm no-print" onclick="doBackup()">Sauvegarder maintenant</button>` : ''}
         ${sansCleSecours? `<p>🗝️ Aucune clé de secours configurée — à générer dans Réglages</p>` : ''}
       `}
@@ -891,10 +906,16 @@ function renderForm(prefill){
             <option value="formulaire_mairie" ${d.modeReception==='formulaire_mairie'?'selected':''}>Formulaire mairie</option>
             <option value="courrier" ${d.modeReception==='courrier'?'selected':''}>Courrier</option>
             <option value="accueil_telephone" ${d.modeReception==='accueil_telephone'?'selected':''}>Accueil / téléphone</option>
+            <option value="transmission" ${d.modeReception==='transmission'?'selected':''}>Liste transmise</option>
             <option value="autre" ${d.modeReception==='autre'?'selected':''}>Autre</option>
           </select>
         </div>
       </div>
+      <label>Origine de l'inscription</label>
+      <select id="f_origine" onchange="majOrigine()">
+        ${Object.entries(ORIGINES).map(([k,l])=>`<option value="${k}" ${origineOf(d)===k?'selected':''}>${esc(l)}</option>`).join('')}
+      </select>
+      <div id="demandeurBlock" style="display:${estTransmise(d)?'none':'block'};">
       ${radio('f_demandeur','personne', d.demandeur, "La personne concernée elle-même")}
       ${radio('f_demandeur','representant', d.demandeur, "Son représentant légal")}
       ${radio('f_demandeur','tiers', d.demandeur, "Un tiers (voisin, famille, médecin, aide à domicile…)")}
@@ -910,6 +931,8 @@ function renderForm(prefill){
           <label style="margin:0; font-weight:400;">La demande est faite par écrit, conformément à l'article R.121-2 du code de l'action sociale et des familles.</label>
         </div>
       </div>
+      </div>
+      <p class="hint" id="origineHint" style="display:${estTransmise(d)?'block':'none'};">Inscription sans demande, sauf opposition : la personne est inscrite dès l'enregistrement et doit recevoir un courrier de confirmation.</p>
     </fieldset>
   </div>
   <div class="card">
@@ -958,11 +981,13 @@ function renderForm(prefill){
       ${radio('f_qualite','65plus', d.qualite, "Personne âgée de 65 ans et plus")}
       ${radio('f_qualite','60inapte', d.qualite, "Personne âgée de 60 ans et plus, reconnue inapte au travail")}
       ${radio('f_qualite','handicap', d.qualite, "Personne adulte en situation de handicap")}
+      ${radio('f_qualite','beneficiaire', d.qualite, "Bénéficiaire de l'APA à domicile, de la PCH ou d'une aide de la caisse de retraite liée à l'autonomie")}
       <label>Prestation ou dispositif d'aide (facultatif)</label>
       <select id="f_prestation">
         <option value="aucun" ${(!d.prestation||d.prestation==='aucun')?'selected':''}>Aucun / non renseigné</option>
         <option value="apa" ${d.prestation==='apa'?'selected':''}>APA</option>
         <option value="pch" ${d.prestation==='pch'?'selected':''}>PCH</option>
+        <option value="aide_caisse" ${d.prestation==='aide_caisse'?'selected':''}>Aide de la caisse de retraite</option>
         <option value="autre_prestation" ${d.prestation==='autre_prestation'?'selected':''}>Autre prestation</option>
         <option value="autre_dispositif" ${d.prestation==='autre_dispositif'?'selected':''}>Autre dispositif d'aide</option>
       </select>
@@ -982,11 +1007,13 @@ function renderForm(prefill){
       ${radio('f_seul','non', d.seul, "Ne vit pas seul(e)")}
       <label>Type de logement</label>
       <select id="f_logement">
+        <option value="" ${!d.logement?'selected':''}>Non renseigné</option>
         <option value="maison" ${d.logement==='maison'?'selected':''}>Maison</option>
         <option value="appartement" ${d.logement==='appartement'?'selected':''}>Appartement</option>
       </select>
       <label>Conditions de rafraîchissement de l'air</label>
       <select id="f_clim">
+        <option value="" ${!d.clim?'selected':''}>Non renseigné</option>
         <option value="aucune" ${d.clim==='aucune'?'selected':''}>Aucune</option>
         <option value="ventilateur" ${d.clim==='ventilateur'?'selected':''}>Ventilateur</option>
         <option value="clim_partielle" ${d.clim==='clim_partielle'?'selected':''}>Climatisation partielle</option>
@@ -1053,12 +1080,19 @@ function findPossibleDuplicate(nom, prenom, naissance, adresse, excludeId){
     (e.naissance===naissance || norm(e.adresse)===norm(adresse)));
 }
 
+function majOrigine(){
+  const t = document.getElementById('f_origine').value !== 'demande';
+  document.getElementById('demandeurBlock').style.display = t ? 'none' : 'block';
+  document.getElementById('origineHint').style.display = t ? 'block' : 'none';
+  if(t) document.getElementById('f_modeReception').value = 'transmission';
+}
 async function submitForm(){
   const err = document.getElementById('formErr');
   const nom = document.getElementById('f_nom').value.trim();
   const prenom = document.getElementById('f_prenom').value.trim();
   const qualite = getRadio('f_qualite');
-  const demandeur = getRadio('f_demandeur');
+  const origine = document.getElementById('f_origine').value, transmise = origine!=='demande';
+  const demandeur = transmise ? null : getRadio('f_demandeur');
   const tel = document.getElementById('f_tel').value.trim();
   const email = document.getElementById('f_email').value.trim();
   const urgTel = document.getElementById('f_urgTel').value.trim();
@@ -1069,7 +1103,7 @@ async function submitForm(){
 
   if(!nom || !prenom){ err.textContent = 'Le nom et le prénom sont obligatoires.'; return; }
   if(!qualite){ err.textContent = "Merci d'indiquer la qualité d'inscription."; return; }
-  if(!demandeur){ err.textContent = "Merci d'indiquer qui effectue la demande."; return; }
+  if(!transmise && !demandeur){ err.textContent = "Merci d'indiquer qui effectue la demande."; return; }
   if(demandeur==='tiers' && !document.getElementById('f_tiersEcrit').checked){
     err.textContent = "Pour une demande faite par un tiers, la case de certification écrite doit être cochée."; return;
   }
@@ -1124,6 +1158,12 @@ async function submitForm(){
     prochaineVerification: wasEditing ? prev.prochaineVerification : null,
     location: window.__formLocTap || (wasEditing ? (prev.location||null) : null),
   };
+  data.origine = origine;
+  data.transmissions = prev?.transmissions || (transmise ? [{source:origine, date:data.dateReception}] : []);
+  data.ecarts = prev?.ecarts || [];
+  if(transmise && data.statut==='demande_recue'){
+    Object.assign(data, {statut:'inscrit', dateInscription:data.dateReception, prochaineVerification:addYearsISO(data.dateReception,5)});
+  }
   if(wasEditing){ appState.entries = appState.entries.map(e => e.id===editingId ? data : e); }
   else{ appState.entries.push(data); }
   addLog(wasEditing ? 'fiche_modifiee' : 'fiche_creee', {ficheId: data.id});
@@ -1132,7 +1172,7 @@ async function submitForm(){
   toast(wasEditing ? 'Fiche mise à jour.' : `Demande enregistrée pour ${prenom} ${nom}.`);
   switchTab('registre');
   if(!wasEditing){
-    setTimeout(()=>toast("Pensez à établir l'accusé de réception depuis la fiche."), 2800);
+    setTimeout(()=>toast(transmise ? "Pensez au courrier de confirmation (Accueil)." : "Pensez à établir l'accusé de réception depuis la fiche."), 2800);
   }
 }
 
@@ -1187,7 +1227,7 @@ function age(naissance){
   if(m < 0 || (m===0 && now.getDate() < d.getDate())) a--;
   return a;
 }
-function qualiteLabel(q){ return {'65plus':'65 ans et +', '60inapte':'60+ inapte', 'handicap':'Handicap', 'a_verifier':'⚠️ Qualité à vérifier'}[q] || q; }
+function qualiteLabel(q){ return {'65plus':'65 ans et +', '60inapte':'60+ inapte', 'handicap':'Handicap', 'beneficiaire':'Bénéficiaire APA / PCH / caisse', 'a_verifier':'⚠️ Qualité à vérifier'}[q] || q; }
 function prioriteInfo(p){
   return {urgente:{label:'Urgente', icon:'🔴', cls:'prio-urgente'}, preventif:{label:'Contrôle préventif', icon:'🟢', cls:'prio-preventif'}}[p]
     || {label:'Normale', icon:'🟠', cls:'prio-normale'};
@@ -1208,6 +1248,9 @@ function registreRowsHtml(){
   if(registreFilter==='60inapte') list = list.filter(e=>e.qualite==='60inapte');
   if(registreFilter==='handicap') list = list.filter(e=>e.qualite==='handicap');
   if(registreFilter==='a_verifier') list = list.filter(e=>e.qualite==='a_verifier');
+  if(registreFilter==='beneficiaire') list = list.filter(e=>e.qualite==='beneficiaire');
+  if(registreFilter==='courrier') list = list.filter(courrierAEnvoyer);
+  if(registreFilter==='ecarts') list = list.filter(e=>(e.ecarts||[]).length);
   if(registreFilter==='seul') list = list.filter(e=>e.seul==='oui');
   if(registreFilter==='sansTel') list = list.filter(e=>!e.tel);
   if(registreFilter==='verif') list = list.filter(e=>e.statut==='inscrit' && verifStatus(e).level!=='ok');
@@ -1229,6 +1272,7 @@ function registreRowsHtml(){
         <span class="pill">${qualiteLabel(e.qualite)}</span>
         ${e.seul==='oui' ? '<span class="pill seul">Vit seul(e)</span>' : ''}
         ${e.statut==='demande_recue' ? '<span class="pill statut-demande">AR à établir</span>' : ''}
+        ${courrierAEnvoyer(e) ? '<span class="pill statut-demande">Courrier à envoyer</span>' : ''}
         ${e.priorite==='urgente' ? '<span class="prio-tag prio-urgente">🔴 Urgente</span>' : ''}
         ${absenceTagHtml(e)}
       </div>`;
@@ -1239,7 +1283,9 @@ function registreRowsHtml(){
 function renderRegistre(){
   const all = appState.entries.filter(e=>e.statut!=='radiee');
   const chips = [
-    ['attente','Demandes en attente'], ['65plus','65 ans et +'], ['60inapte','60+ inapte'], ['handicap','Handicap'],
+    ['attente','Demandes en attente'], ['65plus','65 ans et +'], ['60inapte','60+ inapte'], ['handicap','Handicap'], ['beneficiaire','Bénéficiaires APA / PCH / caisse'],
+    ...(all.some(courrierAEnvoyer) ? [['courrier','✉️ Courrier à envoyer']] : []),
+    ...(all.some(e=>(e.ecarts||[]).length) ? [['ecarts','🔍 Différences à vérifier']] : []),
     ['a_verifier','⚠️ Qualité à vérifier'],
     ['seul','Vit seul(e)'], ['sansTel','Sans téléphone'], ['verif','Vérif. à faire'], ['absence','Absence en cours ou prévue'],
     ...(all.some(e=>!e.sexe) ? [['sansSexe','Sexe à compléter']] : []),
@@ -1262,7 +1308,7 @@ function openDetail(id){
     ['Statut', statutLabel(e.statut)],
     ['Date de naissance', e.naissance || '—'], ['Sexe', {F:'Femme',M:'Homme'}[e.sexe] || 'Non renseigné'], ['Adresse', e.adresse || '—'], ['Téléphone', e.tel || '—'],
     ['Email', e.email || '—'], ['Qualité', qualiteLabel(e.qualite)],
-    ['Prestation / dispositif', {aucun:'Aucun / non renseigné', apa:'APA', pch:'PCH', autre_prestation:'Autre prestation', autre_dispositif:'Autre dispositif'}[e.prestation]||'—'],
+    ['Prestation / dispositif', prestationLabel(e.prestation)],
     ['Vit seul(e)', e.seul==='oui'?'Oui':(e.seul==='non'?'Non':'—')],
     ['Logement', e.logement || '—'], ['Rafraîchissement', e.clim || '—'],
     ["Contact d'urgence", (e.urgNom||'—') + (e.urgTel? ' · '+e.urgTel : '') + (e.urgLien? ' ('+e.urgLien+')' : '')],
@@ -1271,8 +1317,9 @@ function openDetail(id){
     ['Observations', e.observations || '—'],
     ['Représentant légal', e.tuteurNom ? `${e.tuteurNom} (${e.tuteurQualite||''})` : '—'],
     ['Date de réception de la demande', e.dateReception || '—'],
-    ['Demande faite par', e.demandeur==='tiers' ? `Tiers — ${e.tiersNom||''} (${e.tiersQualite||''})` : (e.demandeur==='representant' ? 'Représentant légal' : 'La personne elle-même')],
-    ["Accusé de réception", e.ar && e.ar.etabli ? (e.ar.dateEnvoi ? `Envoyé le ${e.ar.dateEnvoi}` : `Établi le ${e.ar.dateEtabli}, non envoyé`) : 'Non établi'],
+    ['Origine', ORIGINES[origineOf(e)]],
+    ['Demande faite par', estTransmise(e) ? '— (liste transmise)' : e.demandeur==='tiers' ? `Tiers — ${e.tiersNom||''} (${e.tiersQualite||''})` : (e.demandeur==='representant' ? 'Représentant légal' : 'La personne elle-même')],
+    [estTransmise(e) ? 'Courrier de confirmation' : "Accusé de réception", e.ar && e.ar.etabli ? (e.ar.dateEnvoi ? `Envoyé le ${e.ar.dateEnvoi}` : `Établi le ${e.ar.dateEtabli}, non envoyé`) : 'Non établi'],
     ["Date d'inscription", e.dateInscription || '—'],
   ];
   if(e.statut==='inscrit'){
@@ -1289,7 +1336,7 @@ function openDetail(id){
 
   let actions = `<button class="btn btn-ghost" onclick="editEntry('${e.id}')">Modifier la fiche</button>`;
   if(e.statut!=='radiee'){
-    actions += `<button class="btn btn-ghost" onclick="openAccuseReception('${e.id}')">Accusé de réception</button>`;
+    actions += `<button class="btn btn-ghost" onclick="${estTransmise(e) ? `openCourriers(['${e.id}'])` : `openAccuseReception('${e.id}')`}">${estTransmise(e) ? '✉️ Courrier de confirmation' : 'Accusé de réception'}</button>`;
   }
   if(e.statut==='inscrit'){
     actions += `<button class="btn btn-ghost" onclick="askVerification('${e.id}')">Vérifier l'absence d'opposition</button>`;
@@ -1299,6 +1346,8 @@ function openDetail(id){
   }
   if(e.statut!=='radiee'){
     actions += `<button class="btn btn-danger" onclick="openRadiationModal('${e.id}')">Radier du registre</button>`;
+  } else if(isAdmin()){
+    actions += `<button class="btn btn-ghost" onclick="annulerRadiation('${e.id}')">↩️ Annuler la radiation (erreur)</button>`;
   }
 
   const overlay = document.createElement('div');
@@ -1308,6 +1357,7 @@ function openDetail(id){
     <div class="sheet">
       <button class="close" onclick="this.closest('.sheet-overlay').remove()">✕</button>
       <h2>${esc(e.prenom)} ${esc(e.nom)}</h2>
+      ${ecartsHtml(e)}
       <div style="margin:10px 0 16px;">${rowsHtml}</div>
       ${actions}
     </div>`;
@@ -1332,7 +1382,7 @@ function openRadiationModal(id){
     <div class="sheet">
       <button class="close" onclick="this.closest('.sheet-overlay').remove()">✕</button>
       <h2>Radier ${esc(e.prenom)} ${esc(e.nom)}</h2>
-      <p class="hint">Cette personne ne sera plus affichée dans le registre actif. Le motif et la date sont conservés.</p>
+      <p class="hint">Cette personne quitte le registre actif. Sa fiche sera proposée à l'effacement après ${appState.config.retentionRadiationJours} jours.</p>
       <label>Motif de radiation</label>
       <select id="radMotif">
         <option value="demande_personne">Demande de la personne</option>
@@ -1378,13 +1428,11 @@ function openManualPurgeModal(id){
       <button class="close" onclick="this.closest('.sheet-overlay').remove()">✕</button>
       <h2>Supprimer définitivement la fiche</h2>
       <p class="hint">${esc(e.prenom)} ${esc(e.nom)} — radiée le ${esc(e.radiation.date)} (${esc(motifLabel(e.radiation.motif))}).
-      Cette suppression est <strong>irréversible</strong> (y compris depuis une sauvegarde antérieure à cette
-      action). Elle n'est jamais déclenchée automatiquement par le logiciel.</p>
+      Cette suppression est <strong>irréversible</strong>. Les anciennes sauvegardes contiennent encore la fiche : refaites
+      une sauvegarde, puis détruisez les anciennes.</p>
       <div class="check-row">
         <input type="checkbox" id="purgeConfirmCheck">
-        <label style="margin:0; font-weight:400;">Je confirme avoir vérifié, pour ce dossier, que la durée de
-        conservation applicable est dépassée (le cas échéant en lien avec le DPO ou le service juridique de la
-        commune), et je décide de procéder à cette suppression.</label>
+        <label style="margin:0; font-weight:400;">Je confirme la suppression définitive de cette fiche.</label>
       </div>
       <div class="err-msg" id="purgeErr"></div>
       <button class="btn btn-danger" onclick="confirmManualPurge('${id}')">Supprimer définitivement</button>
@@ -1398,8 +1446,7 @@ async function confirmManualPurge(id){
     err.textContent = "Merci de confirmer explicitement avant de poursuivre."; return;
   }
   if(!confirm('Dernière confirmation : supprimer définitivement cette fiche ?')) return;
-  addLog('suppression_manuelle', {ficheId: id});
-  appState.entries = appState.entries.filter(e => e.id !== id);
+  effacerFiches([id]);
   await persist();
   document.querySelector('.sheet-overlay')?.remove();
   toast('Fiche supprimée définitivement.');
@@ -1704,7 +1751,7 @@ function renderReglages(){
       <div class="umeta">Habilité(e) le ${esc(u.dateHabilitation)||'—'} par ${esc(u.habilitePar)||'—'}${u.dateFin? ' · fin prévue '+esc(u.dateFin):''}${u.revoque? ' · révoquée le '+esc(u.dateRevocation)+(u.motifRevocation?' — '+esc(u.motifRevocation):'') : ''}</div>
     </div>`).join('');
   const radieesHtml = radiees.length ? radiees.map(e=>`
-    <div class="log-row">
+    <div class="log-row" style="cursor:pointer;" onclick="openDetail('${e.id}')">
       <span>${esc(e.prenom)} ${esc(e.nom)} — ${motifLabel(e.radiation?.motif)}</span>
       <span>${esc(e.radiation?.date)||''}</span>
     </div>`).join('') : '<p class="hint">Aucune radiation enregistrée.</p>';
@@ -1736,25 +1783,20 @@ function renderReglages(){
       <select id="cfgRappelSauvegarde">
         ${[7,15,30,60].map(m=>`<option value="${m}" ${(cfg.rappelSauvegardeJours||30)==m?'selected':''}>Au bout de ${m} jours</option>`).join('')}
       </select>
-      <label>Alerte de réexamen des fiches radiées</label>
+      <label>Conseil départemental (nom dans les courriers)</label>
+      <input type="text" id="cfgDepartement" value="${esc(cfg.departementNom)}" placeholder="ex : le Conseil départemental de l'Aisne">
+      <label>Caisse de retraite (nom dans les courriers)</label>
+      <input type="text" id="cfgCarsat" value="${esc(cfg.carsatNom)}" placeholder="ex : la Carsat Hauts-de-France">
+      <label>Délai avant effacement des fiches radiées</label>
       <select id="cfgRetention">
-        <option value="0" ${!cfg.retentionRadiationJours?'selected':''}>Aucune alerte</option>
-        <option value="365" ${cfg.retentionRadiationJours==365?'selected':''}>Signaler après 1 an</option>
-        <option value="1095" ${cfg.retentionRadiationJours==1095?'selected':''}>Signaler après 3 ans</option>
-        <option value="1825" ${cfg.retentionRadiationJours==1825?'selected':''}>Signaler après 5 ans</option>
+        ${[15,30,60,90].map(m=>`<option value="${m}" ${cfg.retentionRadiationJours==m?'selected':''}>${m} jours</option>`).join('')}
       </select>
-      <p class="hint">Aucun texte cité dans cette application ne fixe une durée de conservation après radiation :
-      ce paramètre ne déclenche donc <strong>aucune suppression</strong>. Il se contente de faire apparaître les
-      fiches concernées dans une liste de réexamen, une fois le délai choisi écoulé, pour que l'administrateur
-      décide au cas par cas — après avoir déterminé la durée applicable avec son DPO ou son service juridique.
-      Toute suppression définitive reste une action manuelle, individuelle et journalisée (voir ci-dessous).</p>
+      <p class="hint">Une fiche se conserve jusqu'au décès ou à la radiation (article R.121-11 du CASF, décret n° 2026-590). Ce court
+      délai sert seulement à corriger une erreur ; il est à valider avec votre DPO. L'effacement est toujours confirmé par un administrateur.</p>
       ${(function(){
         const list = getFichesAReexaminer();
-        if(!cfg.retentionRadiationJours) return '';
-        if(!list.length) return '<p class="hint">Aucune fiche ne dépasse actuellement ce délai.</p>';
-        return `<div class="warn-banner">${list.length} fiche(s) radiée(s) dépassent ce délai et méritent un réexamen :</div>` +
-          list.map(e=>`<div class="log-row"><span>${esc(e.prenom)} ${esc(e.nom)} — radiée le ${esc(e.radiation.date)}</span>
-            <button class="btn btn-danger btn-sm" onclick="openManualPurgeModal('${e.id}')">Examiner</button></div>`).join('');
+        if(!list.length) return '<p class="hint">Aucune fiche à effacer.</p>';
+        return `<button type="button" class="btn btn-ghost" onclick="openEffacementModal()">🗄️ ${list.length} fiche(s) à effacer</button>`;
       })()}
       <button class="btn btn-primary" onclick="saveCommuneConfig()">Enregistrer</button>
     </div>
@@ -1833,6 +1875,18 @@ function renderReglages(){
     </div>
 
     <div class="card">
+      <h2>Liste du Département ou de la Carsat</h2>
+      <p class="hint">Inscrit les bénéficiaires transmis (APA à domicile, PCH, aides à l'autonomie des caisses de retraite). Vous vérifiez
+      les colonnes, puis chaque personne, avant tout enregistrement.</p>
+      <label>Liste reçue de</label>
+      <select id="trSource"><option value="departement">Département</option><option value="carsat">Carsat</option></select>
+      <label>Date de réception</label>
+      <input type="date" id="trDateReception" value="${todayStr()}" max="${todayStr()}">
+      <button class="btn btn-primary" onclick="openTransmissionImport()">Choisir le fichier (Excel ou CSV)</button>
+      <input type="file" id="trFile" accept=".xlsx,.xls,.ods,.csv,.txt" style="display:none;" onchange="handleTransmissionFile(this.files[0]); this.value='';">
+    </div>
+
+    <div class="card">
       <h2>Import depuis un fichier Excel</h2>
       <p class="hint">Reprend un ancien registre tenu sous tableur (colonnes : Nom, Prénom, Date de naissance,
       Adresse, Téléphone, contact/aidant, Besoins spécifiques, Observations…). Un aperçu s'affiche avant tout
@@ -1890,7 +1944,7 @@ function renderReglages(){
 function logLabel(l){
   const map = {login:'Connexion', logout:'Déconnexion', verrouillage_auto:'Verrouillage automatique',
     fermeture:"Fermeture de l'application",
-    fiche_consultee:'Fiche consultée', impression_tournee:'Fiches de tournée imprimées', nouveau_passage:"Nouvelle journée d'appels", fiche_creee:'Demande créée', fiche_modifiee:'Fiche modifiée', radiation:'Radiation',
+    fiche_consultee:'Fiche consultée', impression_tournee:'Fiches de tournée imprimées', import_transmission:'Liste '+(l.source==='carsat'?'Carsat':'Département')+' importée', courrier_confirmation:'Courrier de confirmation envoyé', radiation_annulee:'Radiation annulée', nouveau_passage:"Nouvelle journée d'appels", fiche_creee:'Demande créée', fiche_modifiee:'Fiche modifiée', radiation:'Radiation',
     ar_envoye:"Accusé de réception envoyé", verification:'Vérification quinquennale',
     suppression_auto:'Suppression automatique (ancien mécanisme, retiré)', suppression_manuelle:'Fiche supprimée définitivement (action manuelle)',
     export_csv:'Export .csv', statut_alerte:"Mise à jour d'appel",
@@ -1997,7 +2051,8 @@ async function saveCommuneConfig(){
     dpoEmail: document.getElementById('cfgDpo').value.trim(),
     verrouillageMinutes: parseInt(document.getElementById('cfgVerrouillage').value, 10),
     rappelSauvegardeJours: parseInt(document.getElementById('cfgRappelSauvegarde').value, 10),
-    retentionRadiationJours: parseInt(document.getElementById('cfgRetention').value, 10) || null,
+    retentionRadiationJours: parseInt(document.getElementById('cfgRetention').value, 10) || 30,
+    departementNom: document.getElementById('cfgDepartement').value.trim(), carsatNom: document.getElementById('cfgCarsat').value.trim(),
     pointDepartLabel: document.getElementById('cfgDepotLabel').value.trim() || 'Mairie',
     prefectureNom: document.getElementById('cfgPrefNom').value.trim(), prefectureEmail: document.getElementById('cfgPrefEmail').value.trim(),
   };
@@ -2725,8 +2780,8 @@ async function doExportCSV(){
     header = ['Nom','Prenom','Adresse','Telephone','Qualite','Priorite','ViteSeul','ContactUrgenceNom','ContactUrgenceTel','BesoinsSpecifiques'];
     rows = list.map(e=>[e.nom,e.prenom,e.adresse,e.tel,qualiteLabel(e.qualite),prioriteInfo(e.priorite).label,e.seul,e.urgNom,e.urgTel,e.besoinsSpecifiques]);
   } else {
-    header = ['Nom','Prenom','DateNaissance','Sexe','Adresse','Telephone','Email','Qualite','Prestation','Priorite','ViteSeul','Logement','ContactUrgenceNom','ContactUrgenceTel','BesoinsSpecifiques','Observations','DateInscription'];
-    rows = list.map(e=>[e.nom,e.prenom,e.naissance,e.sexe,e.adresse,e.tel,e.email,qualiteLabel(e.qualite),e.prestation,prioriteInfo(e.priorite).label,e.seul,e.logement,e.urgNom,e.urgTel,e.besoinsSpecifiques,e.observations,e.dateInscription]);
+    header = ['Nom','Prenom','DateNaissance','Sexe','Adresse','Telephone','Email','Qualite','Prestation','Priorite','ViteSeul','Logement','ContactUrgenceNom','ContactUrgenceTel','BesoinsSpecifiques','Observations','DateInscription','Origine'];
+    rows = list.map(e=>[e.nom,e.prenom,e.naissance,e.sexe,e.adresse,e.tel,e.email,qualiteLabel(e.qualite),e.prestation,prioriteInfo(e.priorite).label,e.seul,e.logement,e.urgNom,e.urgTel,e.besoinsSpecifiques,e.observations,e.dateInscription,ORIGINES[origineOf(e)]]);
   }
   const csv = [header.join(';'), ...rows.map(r=>r.map(v=>`"${(v||'').toString().replace(/"/g,'""')}"`).join(';'))].join('\n');
   const blob = new Blob(['\uFEFF'+csv], {type:'text/csv;charset=utf-8;'});
@@ -2966,6 +3021,407 @@ async function confirmImportRows(){
   cancelImport();
   toast(`${toImport.length} personne(s) importée(s)${skippedCount? ', '+skippedCount+' ignorée(s)':''}.`);
   renderRegistre();
+}
+
+/* ===================== LISTES TRANSMISES PAR LE DÉPARTEMENT / LA CARSAT (art. R.121-1-3 du CASF) ===================== */
+const ORIGINES = {demande:'Demande de la personne ou d\'un tiers', departement:'Liste du Département', carsat:'Liste de la Carsat'};
+function origineOf(e){ return (e && e.origine) || 'demande'; }
+function estTransmise(e){ return origineOf(e) !== 'demande'; }
+function organismeNom(source){
+  const c = appState.config;
+  return source==='carsat' ? (c.carsatNom || 'la Carsat') : (c.departementNom || 'le Conseil départemental');
+}
+function courrierAEnvoyer(e){ return e.statut==='inscrit' && estTransmise(e) && !(e.ar && e.ar.dateEnvoi); }
+function courriersAEnvoyer(){ return appState.entries.filter(courrierAEnvoyer).sort((a,b)=>a.nom.localeCompare(b.nom)); }
+function courrierEnRetard(e){ return courrierAEnvoyer(e) && daysBetween(e.dateReception, todayStr()) >= 30; }
+
+/* Le format des fichiers n'est fixé par aucun texte connu : les colonnes sont proposées automatiquement,
+   puis toujours vérifiées et corrigées par l'administrateur avant la lecture. */
+const TR_CHAMPS = [
+  ['nom','Nom *'],['prenom','Prénom *'],['naissance','Date de naissance'],['sexe','Sexe ou civilité'],
+  ['adresse','Adresse (rue)'],['complement','Complément d\'adresse'],['cp','Code postal'],['ville','Commune'],
+  ['tel','Téléphone'],['email','Adresse électronique'],['prestation','Nature de la prestation'],
+  ['tuteurNom','Protecteur légal : nom'],['tuteurPrenom','Protecteur légal : prénom'],['tuteurQualite','Régime de protection'],
+  ['tuteurAdresse','Protecteur légal : adresse'],['tuteurTel','Protecteur légal : téléphone'],['tuteurEmail','Protecteur légal : adresse électronique'],
+  ['opposition','Opposition (oui / non)'],
+];
+let trImport = null;
+function normCol(s){ return normalizeHeader(s).replace(/[^a-z0-9]+/g,' ').trim(); }
+function detecterColonnes(header){
+  const map = {}, pris = new Set(), cols = header.map(normCol);
+  const prot = /tuteur|curateur|protecteur|mandataire|representant/;
+  const tests = {
+    tuteurEmail: h=>prot.test(h) && /mail|courriel|electronique/.test(h),
+    tuteurTel: h=>prot.test(h) && /\btel|mobile|portable/.test(h),
+    tuteurAdresse: h=>prot.test(h) && /adresse/.test(h),
+    tuteurPrenom: h=>prot.test(h) && /prenom/.test(h),
+    tuteurNom: h=>prot.test(h) && (/\bnom\b/.test(h) || /^(tuteur|curateur|protecteur|mandataire|representant)( legal)?$/.test(h)),
+    tuteurQualite: h=>/regime|mesure|protection/.test(h),
+    opposition: h=>/opposition|oppose/.test(h),
+    email: h=>/mail|courriel|electronique/.test(h),
+    naissance: h=>/naiss/.test(h) && !/lieu|nom|commune|ville|pays|departement/.test(h),
+    sexe: h=>/^(sexe|civilite|genre|titre)\b/.test(h),
+    prenom: h=>/prenom/.test(h),
+    nom: h=>/^nom( (d )?usage| de famille| usuel| marital)?$/.test(h),
+    cp: h=>/code postal|^cp\b/.test(h),
+    complement: h=>/complement|adresse 2|batiment|appartement/.test(h),
+    adresse: h=>/adresse|^rue\b|^voie\b/.test(h),
+    ville: h=>/ville|commune|localite/.test(h) && !/naiss|insee|code/.test(h),
+    tel: h=>/\btel|mobile|portable/.test(h),
+    prestation: h=>/prestation|allocation|nature|\baide\b/.test(h),
+  };
+  Object.entries(tests).forEach(([champ,test])=>{
+    const i = cols.findIndex((h,k)=> h && !pris.has(k) && (champ.startsWith('tuteur') || !prot.test(h)) && test(h));
+    if(i>=0){ map[champ] = i; pris.add(i); }
+  });
+  if(map.nom===undefined){
+    const i = cols.findIndex((h,k)=> h && !pris.has(k) && !prot.test(h) && /\bnom\b/.test(h));
+    if(i>=0) map.nom = i;
+  }
+  return map;
+}
+function trouverLigneTitres(rows){
+  const i = rows.findIndex(r => { const h = r.map(normCol); return h.some(c=>/\bnom\b/.test(c)) && h.some(c=>/prenom/.test(c)); });
+  return i>=0 ? i : Math.max(0, rows.findIndex(r=>r.filter(c=>String(c).trim()).length>=3));
+}
+function dateTransmise(v){
+  const s = String(v??'').trim(); if(!s) return '';
+  let iso = parseAnyDate(s.replace(/^(\d{1,2})[.\-](\d{1,2})[.\-](\d{4}).*$/, '$1/$2/$3').replace(/^(\d{1,2}\/\d{1,2}\/\d{4})\s.*$/, '$1'));
+  const m = !iso && s.match(/^((?:19|20)\d{2})(\d{2})(\d{2})$/);
+  if(m) iso = `${m[1]}-${m[2]}-${m[3]}`;
+  if(!iso) return null;
+  const d = new Date(iso+'T00:00:00Z');
+  return (!isNaN(d) && d.toISOString().slice(0,10)===iso && iso<=todayStr()) ? iso : null; // null = illisible
+}
+function telTransmis(v){ const s = String(v??'').trim(); return /^[1-9]\d{8}$/.test(s) ? '0'+s : s; } // zéro initial perdu par le tableur
+function cleNom(s){ return normalizeHeader(s).replace(/œ/g,'oe').replace(/[^a-z]/g,''); }
+function prestationTransmise(v, source){
+  const t = normCol(v);
+  if(/\bapa\b|autonomie/.test(t)) return 'apa';
+  if(/\bpch\b|compensation/.test(t)) return 'pch';
+  return source==='carsat' ? 'aide_caisse' : 'autre_prestation';
+}
+function openTransmissionImport(){
+  if(!isAdmin()) return;
+  if(typeof XLSX === 'undefined'){ toast('Lecture de fichiers indisponible — ouvrez une fois l\'application avec une connexion internet.'); return; }
+  trImport = { source: document.getElementById('trSource').value, date: document.getElementById('trDateReception').value || todayStr() };
+  if(trImport.date > todayStr()){ toast('La date de réception ne peut pas être dans le futur.'); return; }
+  document.getElementById('trFile').click();
+}
+function handleTransmissionFile(file){
+  if(!isAdmin() || !file || !trImport) return;
+  const reader = new FileReader();
+  reader.onload = () => {
+    try{
+      let wb;
+      if(/\.(csv|txt)$/i.test(file.name)){
+        let txt;
+        try{ txt = new TextDecoder('utf-8', {fatal:true}).decode(reader.result); }
+        catch(e){ txt = new TextDecoder('windows-1252').decode(reader.result); }
+        wb = XLSX.read(txt.replace(/^\uFEFF/,''), {type:'string', raw:true}); // raw : garde le 0 des téléphones
+      } else wb = XLSX.read(reader.result, {type:'array'});
+      const feuilles = wb.SheetNames.map(n=>XLSX.utils.sheet_to_json(wb.Sheets[n], {header:1, raw:false, dateNF:'yyyy-mm-dd', defval:''}));
+      const rows = feuilles.sort((a,b)=>b.length-a.length)[0].filter(r=>r.some(c=>String(c).trim()));
+      if(rows.length<2) throw new Error('vide');
+      trImport.rows = rows;
+      trImport.ligne = trouverLigneTitres(rows);
+      trImport.map = detecterColonnes(rows[trImport.ligne]);
+      openColonnesModal();
+    }catch(e){ toast('Fichier illisible, vide ou protégé par un mot de passe.'); }
+  };
+  reader.readAsArrayBuffer(file);
+}
+function trOverlay(html){
+  document.querySelector('.sheet-overlay')?.remove();
+  const overlay = document.createElement('div');
+  overlay.className = 'sheet-overlay';
+  overlay.innerHTML = `<div class="sheet">${html}</div>`;
+  document.body.appendChild(overlay);
+}
+function cancelTransmissionImport(){ trImport = null; document.querySelector('.sheet-overlay')?.remove(); }
+function changerLigneTitres(v){
+  const n = parseInt(v,10)-1;
+  if(!(n>=0 && n<trImport.rows.length-1)) return;
+  trImport.ligne = n; trImport.map = detecterColonnes(trImport.rows[n]); openColonnesModal();
+}
+function openColonnesModal(){
+  const header = trImport.rows[trImport.ligne], ex = trImport.rows[trImport.ligne+1] || [];
+  trOverlay(`
+    <button class="close no-print" onclick="cancelTransmissionImport()">✕</button>
+    <h2>Vérifier les colonnes</h2>
+    <p class="hint">${esc(ORIGINES[trImport.source])} — ${trImport.rows.length-trImport.ligne-1} ligne(s). Indiquez à quelle colonne du
+    fichier correspond chaque information. Ce qui n'est pas associé n'est pas repris.</p>
+    <label>Ligne des titres dans le fichier</label>
+    <input type="number" min="1" value="${trImport.ligne+1}" onchange="changerLigneTitres(this.value)">
+    ${TR_CHAMPS.map(([k,l])=>`<label>${esc(l)}</label>
+      <select id="col_${k}"><option value="">— Absent du fichier —</option>
+      ${header.map((h,i)=>`<option value="${i}" ${trImport.map[k]===i?'selected':''}>${esc(String(h).trim()||'Colonne '+(i+1))}${String(ex[i]??'').trim() ? ' (ex. : '+esc(String(ex[i]).slice(0,25))+')' : ''}</option>`).join('')}
+      </select>`).join('')}
+    <div class="err-msg" id="colErr"></div>
+    <button class="btn btn-primary" onclick="validerColonnes()">Continuer</button>
+    <button class="btn btn-ghost" onclick="cancelTransmissionImport()">Annuler</button>`);
+}
+function validerColonnes(){
+  const map = {};
+  TR_CHAMPS.forEach(([k])=>{ const v = document.getElementById('col_'+k).value; if(v!=='') map[k] = parseInt(v,10); });
+  if(map.nom===undefined || map.prenom===undefined){ document.getElementById('colErr').textContent = 'Les colonnes Nom et Prénom sont indispensables.'; return; }
+  const vals = Object.values(map);
+  if(new Set(vals).size !== vals.length){ document.getElementById('colErr').textContent = 'La même colonne est utilisée deux fois.'; return; }
+  trImport.map = map;
+  trImport.lignes = lireTransmission(trImport.rows.slice(trImport.ligne+1), map, trImport.source, trImport.date);
+  renderTransmissionPreview();
+}
+function chercherExistant(nom, prenom, naissance, rue){
+  const memes = appState.entries.filter(e=>cleNom(e.nom)===cleNom(nom) && cleNom(e.prenom)===cleNom(prenom));
+  const sur = memes.filter(e=> !naissance || !e.naissance || e.naissance===naissance || (rue && cleNom(e.adresse).startsWith(cleNom(rue)) && cleNom(rue).length>5));
+  const pick = l => l.find(e=>e.statut!=='radiee') || l[0] || null;
+  return { trouve: pick(sur), homonyme: sur.length ? null : pick(memes) };
+}
+function lireTransmission(rows, map, source, date){
+  const vus = new Set();
+  return rows.map(r=>{
+    const g = k => map[k]===undefined ? '' : String(r[map[k]]??'').trim();
+    const nom = g('nom'), prenom = g('prenom');
+    if(!nom && !prenom) return null;
+    const rue = g('adresse'), naissance = dateTransmise(g('naissance'));
+    const adresse = [rue, g('complement'), [g('cp'), g('ville')].filter(Boolean).join(' ')].filter(Boolean).join(', ');
+    const alertes = [];
+    let action = 'creer', bloque = false;
+    if(naissance===null) alertes.push('Date de naissance illisible : '+g('naissance'));
+    if(!adresse) alertes.push('Adresse absente : courrier impossible en l\'état');
+    const tel = telTransmis(g('tel')), tuteurTel = telTransmis(g('tuteurTel'));
+    const entry = {
+      id: crypto.randomUUID(), nom, prenom, naissance: naissance||'', sexe: parseSexe(g('sexe')), adresse,
+      tel, email: g('email'), qualite:'beneficiaire', prestation: prestationTransmise(g('prestation'), source), priorite:'normale',
+      seul:null, logement:'', clim:'', absDebut:'', absFin:'', urgNom:'', urgTel:'', urgLien:'', besoinsSpecifiques:'', observations:'',
+      tuteurNom: [g('tuteurPrenom'), g('tuteurNom')].filter(Boolean).join(' '), tuteurQualite: g('tuteurQualite'),
+      tuteurAdresse: g('tuteurAdresse'), tuteurTel, tuteurEmail: g('tuteurEmail'),
+      dateReception: date, modeReception:'transmission', demandeur:null, tiersNom:'', tiersQualite:'', tiersTel:'', tiersEmail:'', tiersEcrit:false,
+      origine: source, transmissions:[{source, date}], dateMaj: todayStr(), statut:'inscrit',
+      ar:{etabli:false,dateEtabli:null,dateEnvoi:null,agentEnvoi:null,modeEnvoi:null},
+      dateInscription: date, radiation:null, derniereVerification:null, prochaineVerification: addYearsISO(date,5), location:null,
+    };
+    if(!nom || !prenom){ alertes.push('Nom ou prénom manquant'); action='ignorer'; bloque=true; }
+    if(entry.tuteurQualite && !entry.tuteurNom && !/^(non|aucune?|neant|sans|0|-)$/.test(normCol(entry.tuteurQualite)||'-')) alertes.push('Protection juridique indiquée sans nom de protecteur : à vérifier avant le courrier');
+    if(/^(oui|o|x|1|true)$/.test(normCol(g('opposition')))){ alertes.push('Opposition indiquée dans le fichier : ne peut pas être inscrite'); action='ignorer'; bloque=true; }
+    if(naissance && age(naissance)<18){ alertes.push('Personne mineure : hors registre'); action='ignorer'; bloque=true; }
+    const cle = cleNom(nom)+'|'+cleNom(prenom)+'|'+(naissance||cleNom(adresse));
+    if(!bloque && vus.has(cle)){ alertes.push('Ligne en double dans le fichier'); action='ignorer'; bloque=true; }
+    vus.add(cle);
+    const {trouve, homonyme} = chercherExistant(nom, prenom, naissance, rue);
+    if(!bloque && trouve){
+      if(trouve.statut==='radiee'){
+        action = 'ignorer';
+        alertes.push(`Déjà radiée le ${dateFr(trouve.radiation?.date)} (${motifLabel(trouve.radiation?.motif)}) : à vérifier avant toute réinscription`);
+      } else {
+        action = 'completer';
+        if(!naissance || !trouve.naissance) alertes.push('Rapprochée sur le nom seul, sans date de naissance commune : vérifiez qu\'il s\'agit de la même personne');
+      }
+    } else if(!bloque && homonyme) alertes.push('Homonyme au registre avec une autre date de naissance');
+    return { entry, alertes, action, bloque, existant: trouve && trouve.statut!=='radiee' ? trouve.id : null };
+  }).filter(Boolean);
+}
+function renderTransmissionPreview(){
+  const L = trImport.lignes, n = a => L.filter(x=>x.action===a).length;
+  trOverlay(`
+    <button class="close no-print" onclick="cancelTransmissionImport()">✕</button>
+    <h2>Aperçu de la liste</h2>
+    <p class="hint">${esc(ORIGINES[trImport.source])}, reçue le ${dateFr(trImport.date)}. Rien n'est encore enregistré.</p>
+    <div class="synth-row">
+      <div class="synth-chip"><b id="trN1">${n('creer')}</b><span>à inscrire</span></div>
+      <div class="synth-chip"><b id="trN2">${n('completer')}</b><span>déjà inscrits</span></div>
+      <div class="synth-chip"><b id="trN3">${n('ignorer')}</b><span>ignorés</span></div>
+    </div>
+    <p class="hint">« Compléter » remplit seulement les informations vides de la fiche. Les différences sont signalées sur la fiche, jamais remplacées d'office.</p>
+    ${L.map((x,i)=>`<div class="entry-card tr-ligne" style="cursor:default;">
+      <div class="name">${esc(x.entry.prenom)} ${esc(x.entry.nom)}${x.entry.naissance?' · '+dateFr(x.entry.naissance):''}</div>
+      <div class="meta">${esc(x.entry.adresse)||'Adresse non renseignée'}${x.entry.tel?' · '+esc(x.entry.tel):''} · ${esc(prestationLabel(x.entry.prestation))}</div>
+      ${x.alertes.map(a=>`<div class="meta" style="color:var(--danger);">⚠️ ${esc(a)}</div>`).join('')}
+      ${x.bloque ? '<div class="meta"><strong>Ignorée</strong></div>' : `<select onchange="setTrAction(${i}, this.value)">
+        ${x.existant ? `<option value="completer" ${x.action==='completer'?'selected':''}>Compléter la fiche existante</option>` : ''}
+        <option value="creer" ${x.action==='creer'?'selected':''}>Inscrire (nouvelle fiche)</option>
+        <option value="ignorer" ${x.action==='ignorer'?'selected':''}>Ignorer</option></select>`}
+    </div>`).join('') || '<p class="hint">Aucune personne trouvée dans ce fichier.</p>'}
+    <button class="btn btn-primary" onclick="confirmTransmissionImport()">Enregistrer la liste</button>
+    <button class="btn btn-ghost" onclick="openColonnesModal()">Retour aux colonnes</button>
+    <button class="btn btn-ghost" onclick="cancelTransmissionImport()">Annuler</button>`);
+}
+function setTrAction(i, v){
+  trImport.lignes[i].action = v;
+  ['creer','completer','ignorer'].forEach((a,k)=>{ document.getElementById('trN'+(k+1)).textContent = trImport.lignes.filter(x=>x.action===a).length; });
+}
+const CHAMPS_COMPARES = {naissance:'Date de naissance', sexe:'Sexe', adresse:'Adresse', tel:'Téléphone', email:'Email',
+  tuteurNom:'Protecteur légal', tuteurQualite:'Régime de protection', tuteurAdresse:'Adresse du protecteur', tuteurTel:'Téléphone du protecteur', tuteurEmail:'Email du protecteur'};
+function completerFiche(e, t, source, date){
+  const f = {...e}, ecarts = (e.ecarts||[]).filter(x=>x.source!==source);
+  const eq = (k,a,b) => k==='tel'||k==='tuteurTel' ? a.replace(/\D/g,'')===b.replace(/\D/g,'') : normCol(a)===normCol(b);
+  Object.keys(CHAMPS_COMPARES).forEach(k=>{
+    if(!t[k]) return;
+    if(!f[k]) f[k] = t[k];
+    else if(!eq(k, String(f[k]), String(t[k]))) ecarts.push({champ:k, valeur:t[k], source, date});
+  });
+  if(!f.prestation || f.prestation==='aucun') f.prestation = t.prestation;
+  f.ecarts = ecarts;
+  f.transmissions = [...(e.transmissions||[]), {source, date}];
+  if(e.statut==='demande_recue'){ // demande encore en attente : la transmission vaut inscription, un courrier est dû
+    Object.assign(f, {origine:source, statut:'inscrit', dateReception:date, dateInscription:date, prochaineVerification:addYearsISO(date,5), ar:t.ar});
+  }
+  f.dateMaj = todayStr();
+  return f;
+}
+async function confirmTransmissionImport(){
+  if(!isAdmin() || !trImport) return;
+  const {source, date, lignes} = trImport;
+  const crees = lignes.filter(x=>x.action==='creer'), compl = lignes.filter(x=>x.action==='completer');
+  if(!crees.length && !compl.length){ toast('Aucune ligne à enregistrer.'); return; }
+  if(!confirm(`Inscrire ${crees.length} personne(s) et compléter ${compl.length} fiche(s) ?`)) return;
+  if(trImport !== null && trImport.fait) return;
+  trImport.fait = true;
+  compl.forEach(x=>{ appState.entries = appState.entries.map(e=> e.id===x.existant ? completerFiche(e, x.entry, source, date) : e); });
+  crees.forEach(x=>appState.entries.push(x.entry));
+  addLog('import_transmission', {source, nb:crees.length, completees:compl.length, ignorees:lignes.length-crees.length-compl.length});
+  await persist();
+  cancelTransmissionImport();
+  toast(`${crees.length} inscription(s), ${compl.length} fiche(s) complétée(s).`);
+  switchTab('accueil');
+}
+function ecartsHtml(e){
+  if(e.statut==='radiee' || !(e.ecarts||[]).length) return '';
+  return `<div class="warn-banner"><strong>Différences avec la liste reçue</strong>${e.ecarts.map((x,i)=>`
+    <p style="margin:8px 0 4px;">${esc(CHAMPS_COMPARES[x.champ])} : « ${esc(x.valeur)} » (${x.source==='carsat'?'Carsat':'Département'}, ${dateFr(x.date)})</p>
+    <button class="btn btn-ghost btn-sm" onclick="traiterEcart('${e.id}',${i},true)">Utiliser cette valeur</button>
+    <button class="btn btn-ghost btn-sm" onclick="traiterEcart('${e.id}',${i},false)">Garder la fiche</button>`).join('')}</div>`;
+}
+async function traiterEcart(id, i, appliquer){
+  const e = appState.entries.find(x=>x.id===id), x = e && e.ecarts && e.ecarts[i];
+  if(!x) return;
+  if(appliquer){ e[x.champ] = x.valeur; if(x.champ==='adresse') e.location = null; e.dateMaj = todayStr(); } // nouvelle adresse : ancien point GPS faux
+  e.ecarts = e.ecarts.filter((_,k)=>k!==i);
+  addLog('fiche_modifiee', {ficheId:id});
+  await persist();
+  document.querySelector('.sheet-overlay')?.remove();
+  openDetail(id);
+}
+
+/* ---- Courrier de confirmation d'inscription ---- */
+function prestationLabel(p){ return {aucun:'Aucun / non renseigné', apa:'APA', pch:'PCH', aide_caisse:'Aide de la caisse de retraite', autre_prestation:'Autre prestation', autre_dispositif:'Autre dispositif'}[p]||'—'; }
+function courrierHtml(e){
+  const c = appState.config, tut = !!e.tuteurNom;
+  const org = organismeNom(origineOf(e)), Org = org.charAt(0).toUpperCase()+org.slice(1);
+  const aide = {apa:"de l'allocation personnalisée d'autonomie (APA)", pch:'de la prestation de compensation du handicap (PCH)', aide_caisse:"d'une aide de la caisse de retraite liée à la perte d'autonomie"}[e.prestation] || "d'une aide liée à l'autonomie";
+  const commune = c.communeNom || '[commune à renseigner]';
+  const civ = e.sexe==='F'?'Madame ':e.sexe==='M'?'Monsieur ':'', qui = `${civ}${e.prenom} ${e.nom}`;
+  const p = t => `<p style="margin:0 0 9px;">${t}</p>`;
+  return `<div class="courrier" style="break-after:page; font-size:0.95rem; line-height:1.45; padding:4px 2px 18px;">
+    <div style="display:flex; gap:10px; align-items:flex-start;"><img src="${COMMUNE_LOGO}" alt="" style="width:42px;">
+      <div><strong>${esc(commune)}</strong><br>${esc(c.communeAdresse)}${c.communeTel?'<br>'+esc(c.communeTel):''}${c.communeEmail?'<br>'+esc(c.communeEmail):''}</div></div>
+    <div style="margin:18px 0 18px 48%;">${tut ? `${esc(e.tuteurNom)}<br>Protecteur légal de ${esc(qui)}<br>${esc(e.tuteurAdresse||e.adresse)||'[adresse à compléter]'}` : `${esc(qui)}<br>${esc(e.adresse)||'[adresse à compléter]'}`}<br><br>Le ${dateFr(todayStr())}</div>
+    ${p(`<strong>Objet : inscription au registre communal des personnes âgées ou en situation de handicap</strong>`)}
+    ${p('Madame, Monsieur,')}
+    ${tut ? p(`${esc(qui)}, dont vous assurez la protection juridique, bénéficie ${aide}. ${esc(Org)} nous a transmis ses coordonnées. Nous vous confirmons son inscription au registre communal depuis le ${dateFr(e.dateInscription)}.`)
+          : p(`Vous bénéficiez ${aide}. ${esc(Org)} nous a transmis vos coordonnées. Nous vous confirmons votre inscription au registre communal depuis le ${dateFr(e.dateInscription)}.`)}
+    ${p(`Ce registre permet à la mairie de prendre des nouvelles des personnes inscrites en cas de canicule, de grand froid ou d'autre risque exceptionnel. Il sert aussi à les informer de leurs droits et des aides existantes, à lutter contre l'isolement et à repérer une perte d'autonomie.`)}
+    ${p(`<strong>Vous n'avez aucune démarche à faire.</strong> ${tut?'Vous pouvez demander sa radiation':'Vous pouvez demander à être radié(e) du registre'} à tout moment, auprès de la mairie.`)}
+    ${p(`Pour que nous puissions agir vite, signalez-nous tout changement d'adresse ou de téléphone, une absence prolongée et le nom d'une personne à prévenir.`)}
+    ${p(`Veuillez agréer, Madame, Monsieur, l'expression de nos salutations distinguées.`)}
+    <p style="margin:10px 0 34px 48%;">Le maire${c.responsableNom?',<br>'+esc(c.responsableNom):''}</p>
+    <div style="border-top:1px solid #999; padding-top:8px; font-size:0.78rem; line-height:1.35;">
+      <strong>Protection des données personnelles</strong> — Responsable : le maire de la commune (coordonnées ci-dessus).
+      ${c.dpoEmail?`Délégué à la protection des données : ${esc(c.dpoEmail)}. `:''}Fondement : mission confiée au maire par l'article L.121-6-1 du code de l'action sociale et des familles.
+      Origine des données : ${esc(org)}. Données reçues : identité, date de naissance, sexe, coordonnées, nature de la prestation et, le cas échéant, protection juridique et coordonnées du protecteur ; aucune information sur l'état de santé.
+      Accès : personnes désignées par le maire, soumises au secret professionnel ; transmission possible au préfet en cas de plan d'alerte.
+      Conservation : jusqu'à la radiation ou au décès, puis effacement ; traces d'utilisation gardées un an.
+      Droits d'accès, de rectification, de limitation et d'opposition : auprès de la mairie. Réclamation possible auprès de la CNIL (www.cnil.fr).
+      Aucune utilisation électorale ou commerciale n'est autorisée.</div>
+  </div>`;
+}
+let courriersOuverts = [];
+function openCourriers(ids){
+  const list = (ids ? appState.entries.filter(e=>ids.includes(e.id)) : courriersAEnvoyer()).filter(e=>e.statut==='inscrit' && estTransmise(e));
+  if(!list.length){ toast('Aucun courrier à préparer.'); return; }
+  const c = appState.config;
+  const manque = [['communeNom','nom de la commune'],['communeAdresse','adresse de la mairie'],['responsableNom','nom du maire'],['dpoEmail','contact du DPO']].filter(([k])=>!c[k]).map(x=>x[1]);
+  const sansAdresse = list.filter(e=> e.tuteurNom ? !(e.tuteurAdresse||e.adresse) : !e.adresse);
+  courriersOuverts = list.filter(e=>!sansAdresse.includes(e)).map(e=>e.id);
+  const deja = list.length===1 && list[0].ar && list[0].ar.dateEnvoi;
+  trOverlay(`
+    <button class="close no-print" onclick="this.closest('.sheet-overlay').remove()">✕</button>
+    <div class="no-print">
+      <h2>Courriers de confirmation (${courriersOuverts.length})</h2>
+      <div class="warn-banner">Texte à faire relire par votre DPO avant le premier envoi.</div>
+      ${manque.length?`<div class="warn-banner">À compléter dans Réglages : ${manque.join(', ')}.</div>`:''}
+      ${sansAdresse.length?`<div class="warn-banner">Sans adresse, courrier non préparé : ${sansAdresse.map(e=>esc(e.prenom+' '+e.nom)).join(', ')}.</div>`:''}
+      ${deja?`<p class="hint">Déjà envoyé le ${dateFr(list[0].ar.dateEnvoi)}.</p>`:''}
+      ${courriersOuverts.length?`<button class="btn btn-ghost" onclick="window.print()">🖨️ Imprimer</button>
+      <label>Mode d'envoi</label><select id="courrierMode"><option value="courrier">Courrier</option><option value="remise">Remise en main propre</option></select>
+      <button class="btn btn-primary" onclick="marquerCourriersEnvoyes()">Marquer comme envoyé${courriersOuverts.length>1?'s':''} (${courriersOuverts.length})</button>`:''}
+      <hr class="divider">
+    </div>
+    ${list.filter(e=>courriersOuverts.includes(e.id)).map(courrierHtml).join('')}`);
+}
+async function marquerCourriersEnvoyes(){
+  const mode = document.getElementById('courrierMode').value, n = courriersOuverts.length;
+  if(!confirm(`Confirmer l'envoi de ${n} courrier(s) à la date d'aujourd'hui ?`)) return;
+  const ids = new Set(courriersOuverts);
+  appState.entries = appState.entries.map(e=> ids.has(e.id) ? {...e, ar:{etabli:true, dateEtabli:(e.ar&&e.ar.dateEtabli)||todayStr(), dateEnvoi:todayStr(), agentEnvoi:currentUser, modeEnvoi:mode}} : e);
+  ids.forEach(id=>addLog('courrier_confirmation', {ficheId:id, mode}));
+  courriersOuverts = [];
+  await persist();
+  document.querySelector('.sheet-overlay')?.remove();
+  toast(`${n} courrier(s) marqué(s) comme envoyé(s).`);
+  switchTab(activeTab);
+}
+
+/* ---- Radiation : annulation et effacement définitif ---- */
+async function annulerRadiation(id){
+  if(!isAdmin()) return;
+  const e = appState.entries.find(x=>x.id===id);
+  if(!e || e.statut!=='radiee') return;
+  if(!confirm(`Annuler la radiation de ${e.prenom} ${e.nom} ? À réserver à une erreur : la personne redevient inscrite.`)) return;
+  e.statut = e.dateInscription ? 'inscrit' : 'demande_recue'; e.radiation = null; e.dateMaj = todayStr();
+  addLog('radiation_annulee', {ficheId:id});
+  await persist();
+  document.querySelector('.sheet-overlay')?.remove();
+  toast('Radiation annulée.');
+  switchTab(activeTab);
+}
+function effacerFiches(ids){
+  // Les statuts restent pour les bilans, sans nom possible ; les textes libres liés à la personne partent avec la fiche.
+  const s = new Set(ids);
+  appState.entries = appState.entries.filter(e=>!s.has(e.id));
+  appState.campagnes.forEach(c=>Object.keys(c.resultats).forEach(id=>{
+    if(!s.has(id)) return;
+    const r = c.resultats[id]; r.note = '';
+    if(Array.isArray(r.historique)) r.historique = r.historique.map(h=>({...h, note:''}));
+  }));
+  appState.tournees.forEach(t=>t.sousTournees.forEach(st=>st.visites.forEach(v=>{ if(s.has(v.personneId) && v.resultat) v.resultat.observation = ''; })));
+  ids.forEach(id=>addLog('suppression_manuelle', {ficheId:id}));
+}
+function openEffacementModal(){
+  if(!isAdmin()) return;
+  const list = getFichesAReexaminer();
+  if(!list.length){ toast('Aucune fiche à effacer.'); return; }
+  trOverlay(`
+    <button class="close" onclick="this.closest('.sheet-overlay').remove()">✕</button>
+    <h2>Fiches à effacer (${list.length})</h2>
+    <p class="hint">Radiées depuis au moins ${appState.config.retentionRadiationJours} jours. Décochez celles à garder pour l'instant.</p>
+    ${list.map(e=>`<div class="select-row"><input type="checkbox" class="eff" value="${esc(e.id)}" checked>
+      <div class="srmeta"><span class="srname">${esc(e.prenom)} ${esc(e.nom)}</span><br><span class="hint">${esc(motifLabel(e.radiation.motif))} — ${dateFr(e.radiation.date)}</span></div></div>`).join('')}
+    <div class="warn-banner">Effacement définitif, observations comprises. Les anciennes sauvegardes contiennent encore ces fiches : créez-en une nouvelle, puis détruisez les anciennes.</div>
+    <button class="btn btn-danger" onclick="confirmEffacement()">Effacer les fiches cochées</button>
+    <button class="btn btn-ghost" onclick="this.closest('.sheet-overlay').remove()">Annuler</button>`);
+}
+async function confirmEffacement(){
+  if(!isAdmin()) return;
+  const permis = new Set(getFichesAReexaminer().map(e=>e.id));
+  const ids = [...document.querySelectorAll('.eff:checked')].map(x=>x.value).filter(id=>permis.has(id));
+  if(!ids.length){ toast('Aucune fiche cochée.'); return; }
+  if(!confirm(`Effacer définitivement ${ids.length} fiche(s) ?`)) return;
+  effacerFiches(ids);
+  await persist();
+  document.querySelector('.sheet-overlay')?.remove();
+  toast(`${ids.length} fiche(s) effacée(s). Pensez à refaire une sauvegarde.`);
+  switchTab(activeTab);
 }
 
 /* ===================== TRANSMISSION AU REPRÉSENTANT DE L'ÉTAT ===================== */
@@ -3945,7 +4401,7 @@ function mountTapMap(containerId, initial){
   });
   currentLeafletMap = map;
   window.__locMapId = containerId;
-  setTimeout(()=>map.invalidateSize(), 60);
+  setTimeout(()=>{ if(map.getContainer().isConnected && currentLeafletMap===map) map.invalidateSize(); }, 60);
 }
 async function saveLocationManuel(id){
   if(!window.__locTap){ toast('Touchez la carte pour placer le point.'); return; }
@@ -4029,7 +4485,7 @@ function mountFormLocationMap(){
     else marker = L.marker(ev.latlng, {draggable:true, icon:pinIcon()}).addTo(map).on('dragend', ()=>{ const p=marker.getLatLng(); update(p.lat,p.lng); });
   });
   currentLeafletMap = map;
-  setTimeout(()=>map.invalidateSize(), 60);
+  setTimeout(()=>{ if(map.getContainer().isConnected && currentLeafletMap===map) map.invalidateSize(); }, 60);
 }
 function updateFormLocStatus(){
   const el = document.getElementById('formLocStatus');
@@ -4145,7 +4601,7 @@ function mountMarkersMap(containerId, points, depot, retour){
     });
     if(bounds.length) map.fitBounds(bounds, {padding:[28,28]});
     currentLeafletMap = map;
-    setTimeout(()=>map.invalidateSize(), 60);
+    setTimeout(()=>{ if(map.getContainer().isConnected && currentLeafletMap===map) map.invalidateSize(); }, 60);
     return true;
   }catch(e){ return false; }
 }
@@ -4283,9 +4739,16 @@ function showHelpModal(){
         de l'état actuel est créée automatiquement — non désactivable.</p>
         <p>L'export propose trois niveaux : administrative (identité + qualité), opérationnelle (+ coordonnées et
         éléments utiles à une visite), et complet (toutes les données, avec justification renforcée obligatoire).</p>
-        <p>Les fiches radiées ne sont <strong>jamais supprimées automatiquement</strong> : un seuil d'alerte
-        (« Signaler après 1/3/5 ans ») les fait seulement apparaître dans une liste de réexamen ; la suppression
-        définitive reste une action manuelle, fiche par fiche, avec confirmation explicite.</p>`)}
+        <p>Une fiche radiée est <strong>proposée à l'effacement</strong> après le délai choisi (30 jours par défaut). D'ici là, un
+        administrateur peut annuler une radiation faite par erreur. Rien n'est effacé sans confirmation.</p>`)}
+
+      ${helpSection('help-transmission', '✉️ Listes du Département et de la Carsat', `
+        <p>1. <strong>Réglages › Liste du Département ou de la Carsat</strong> : choisissez l'organisme, la date et le fichier.</p>
+        <p>2. <strong>Vérifiez les colonnes</strong>, puis l'aperçu. Une personne déjà inscrite est complétée, une personne radiée est
+        ignorée sauf décision contraire.</p>
+        <p>3. <strong>Accueil › Préparer les courriers</strong> : imprimez, envoyez, puis marquez comme envoyés. À faire dans le mois.</p>
+        <p>4. Si une information diffère, la fiche affiche les deux valeurs et vous choisissez.</p>
+        <p>Conservez le fichier reçu le moins longtemps possible : supprimez-le une fois la liste enregistrée.</p>`)}
       <p class="hint" style="text-align:center; margin-top:16px;">Application développée par François Liéveaux — version ${esc(APP_VERSION)}</p>
     </div>`;
   document.body.appendChild(overlay);
@@ -4303,11 +4766,11 @@ function showLegalModal(){
       <h2>Notice d'information</h2>
       <p style="font-size:0.9rem; margin-top:12px;"><strong>Responsable du traitement :</strong> le maire de ${esc(cfg.communeNom||'la commune')}${cfg.communeAdresse? ', '+esc(cfg.communeAdresse):''}${cfg.communeTel? ' — '+esc(cfg.communeTel):''}${cfg.communeEmail? ' — '+esc(cfg.communeEmail):''}.</p>
       <p style="font-size:0.9rem;"><strong>Base juridique :</strong> article L.121-6-1 et articles R.121-1-1 et suivants du code de l'action sociale et des familles, tels que modifiés par le décret n° 2026-590 du 3 juillet 2026.</p>
-      <p style="font-size:0.9rem;"><strong>Finalités :</strong> organiser un contact périodique avec les personnes inscrites en cas de risque exceptionnel (canicule, grand froid…), informer sur les droits aux prestations et dispositifs d'aide, lutter contre l'isolement social.</p>
-      <p style="font-size:0.9rem;"><strong>Données collectées :</strong> identité, coordonnées, qualité d'inscription, conditions de vie à domicile, contact d'urgence et, le cas échéant, représentant légal.</p>
+      <p style="font-size:0.9rem;"><strong>Finalités :</strong> organiser un contact périodique avec les personnes inscrites en cas de risque exceptionnel (canicule, grand froid…), informer sur les droits aux prestations et dispositifs d'aide, lutter contre l'isolement social et repérer une perte d'autonomie.</p>
+      <p style="font-size:0.9rem;"><strong>Données collectées :</strong> identité, coordonnées, qualité d'inscription, nature de la prestation, conditions de vie à domicile, contact d'urgence et, le cas échéant, représentant légal.</p>
       <p style="font-size:0.9rem;"><strong>Destinataires :</strong> les personnes nommément désignées par le maire, tenues au secret professionnel ; en cas de déclenchement du plan d'alerte, transmission possible au représentant de l'État dans le département, dans un cadre strictement encadré.</p>
-      <p style="font-size:0.9rem;"><strong>Conservation :</strong> les données du registre actif sont conservées jusqu'au décès de la personne ou jusqu'à sa radiation. Les données sont conservées pendant les durées applicables aux finalités poursuivies, conformément aux textes en vigueur ; aucun texte cité dans cette notice ne fixe à ce jour une durée précise pour la période postérieure à la radiation. Dans l'attente d'une politique de conservation arrêtée par la commune (le cas échéant avec son délégué à la protection des données), aucune suppression n'intervient automatiquement : le logiciel signale seulement à l'administrateur les fiches radiées anciennes pour réexamen, et toute suppression définitive résulte d'une décision manuelle et individuelle, tracée dans le journal. Les données techniques de traçabilité (journal des connexions et opérations) sont conservées un an.</p>
-      <p style="font-size:0.9rem;">Cette application ne se présente pas comme conforme à une certification RGPD officielle : les points ci-dessus décrivent le fonctionnement du logiciel et n'exonèrent pas la commune de valider sa politique de conservation avec un juriste ou son DPO.</p>
+      <p style="font-size:0.9rem;"><strong>Origine :</strong> la personne, son représentant ou un tiers ; pour les bénéficiaires de l'APA à domicile, de la PCH et d'aides des caisses de retraite liées à la perte d'autonomie, le Conseil départemental ou la Carsat, sauf opposition.</p>
+      <p style="font-size:0.9rem;"><strong>Conservation :</strong> jusqu'au décès de la personne ou à sa radiation (article R.121-11 du code de l'action sociale et des familles). La fiche est ensuite proposée à l'effacement après ${cfg.retentionRadiationJours} jours, délai destiné à corriger une erreur. Les données techniques de traçabilité sont conservées un an.</p>
       <p style="font-size:0.9rem;"><strong>Droits :</strong> accès, rectification, limitation et opposition au traitement (articles 15, 16, 18 et 21 du RGPD), ainsi que possibilité de demander la radiation du registre à tout moment.</p>
       ${cfg.dpoEmail ? `<p style="font-size:0.9rem;"><strong>Contact DPO / RGPD :</strong> ${esc(cfg.dpoEmail)}</p>` : ''}
       <p style="font-size:0.9rem;">Toute réutilisation de ce registre à des fins électorales ou commerciales, ou à toute fin étrangère aux finalités décrites ci-dessus, est interdite.</p>
