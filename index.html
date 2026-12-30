@@ -322,7 +322,7 @@ function isValidEmail(v){ return !v || /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(v); }
 
 /* ===================== CRYPTO HELPERS ===================== */
 /* ===================== VERSION & MIGRATION ===================== */
-const APP_VERSION = '3.10.1';
+const APP_VERSION = '3.10.2';
 const APP_VERSION_DATE = '2026-12-30';
 /* Blason de la commune de Pasly, intégré en image embarquée (aucune dépendance réseau,
    cohérent avec le fonctionnement hors ligne de l'application). */
@@ -827,13 +827,13 @@ function renderAccueil(){
       if(r && r.at && r.at.slice(0,10)===todayStr()) contactesAuj++;
     });
   }
+  const suites = interventionsATraiter(), tourneeInterventions = suites.length;
   const tournee = getActiveTournee();
-  let tourneeVisitesRestantes = 0, tourneeUrgentes = 0, tourneeInterventions = 0, tourneeAujourdhui = 0;
+  let tourneeVisitesRestantes = 0, tourneeUrgentes = 0, tourneeAujourdhui = 0;
   if(tournee){
     const all = tournee.sousTournees.flatMap(s=>s.visites);
     tourneeVisitesRestantes = all.filter(v=>!v.resultat).length;
     tourneeUrgentes = all.filter(v=>!v.resultat && entryPriorite(v.personneId)==='urgente').length;
-    tourneeInterventions = all.filter(v=>v.resultat && v.resultat.code==='intervention').length;
     tourneeAujourdhui = all.filter(v=>v.resultat && v.resultat.at && v.resultat.at.slice(0,10)===todayStr()).length;
   }
   const aReexaminer = isAdmin() ? getFichesAReexaminer().length : 0;
@@ -851,7 +851,13 @@ function renderAccueil(){
         ${counts.danger? `<p>🔴 ${counts.danger} vérification(s) quinquennale(s) en retard</p>` : ''}
         ${enAttente.length? `<p>📝 ${enAttente.length} demande(s) en attente d'accusé de réception</p>` : ''}
         ${qualiteAVerifier? `<p>⚠️ ${qualiteAVerifier} fiche(s) avec qualité d'inscription à vérifier (import)</p>` : ''}
-        ${tourneeInterventions? `<p>🚑 ${tourneeInterventions} intervention(s) à suivre suite à une visite</p>` : ''}
+        ${tourneeInterventions? `<p>🚑 ${tourneeInterventions} intervention(s) à suivre suite à une visite</p>
+          ${suites.map(({t,v,e})=>`<div class="entry-card" onclick="openDetail('${e.id}')">
+            <div class="name">${esc(e.prenom)} ${esc(e.nom)}</div>
+            <div class="meta">${fmtDT(v.resultat.at)} · ${esc(v.resultat.agent)}</div>
+            ${v.resultat.observation ? `<p style="margin:6px 0; white-space:pre-wrap;">${esc(v.resultat.observation)}</p>` : ''}
+            <button class="btn btn-ghost btn-sm no-print" onclick="event.stopPropagation(); openTraiterIntervention('${t.id}','${e.id}')">✓ Marquer comme traitée</button>
+          </div>`).join('')}` : ''}
         ${courriers.length? `<p>✉️ ${courriers.length} courrier(s) de confirmation à envoyer${courriersRetard? ` — <strong>${courriersRetard} au-delà d'un mois</strong>`:''}</p><button class="btn btn-primary btn-sm no-print" onclick="openCourriers()">Préparer les courriers</button>` : ''}
         ${nbEcarts? `<p>🔍 ${nbEcarts} fiche(s) différente(s) de la liste reçue (Registre › « Différences à vérifier »)</p>` : ''}
         ${aReexaminer? `<p>🗄️ ${aReexaminer} fiche(s) radiée(s) à effacer</p><button class="btn btn-ghost btn-sm no-print" onclick="openEffacementModal()">Voir les fiches à effacer</button>` : ''}
@@ -1359,6 +1365,7 @@ function openDetail(id){
       <h2>${esc(e.prenom)} ${esc(e.nom)}</h2>
       ${ecartsHtml(e)}
       <div style="margin:10px 0 16px;">${rowsHtml}</div>
+      ${visitesPersonneHtml(e.id)}
       ${actions}
     </div>`;
   document.body.appendChild(overlay);
@@ -1959,7 +1966,7 @@ function renderReglages(){
 function logLabel(l){
   const map = {login:'Connexion', logout:'Déconnexion', verrouillage_auto:'Verrouillage automatique',
     fermeture:"Fermeture de l'application",
-    fiche_consultee:'Fiche consultée', impression_tournee:'Fiches de tournée imprimées', import_transmission:'Liste '+(l.source==='carsat'?'Carsat':'Département')+' importée', courrier_confirmation:'Courrier de confirmation envoyé', radiation_annulee:'Radiation annulée', nouveau_passage:"Nouvelle journée d'appels", fiche_creee:'Demande créée', fiche_modifiee:'Fiche modifiée', radiation:'Radiation',
+    fiche_consultee:'Fiche consultée', impression_tournee:'Fiches de tournée imprimées', import_transmission:'Liste '+(l.source==='carsat'?'Carsat':'Département')+' importée', courrier_confirmation:'Courrier de confirmation envoyé', radiation_annulee:'Radiation annulée', intervention_traitee:'Intervention traitée', nouveau_passage:"Nouvelle journée d'appels", fiche_creee:'Demande créée', fiche_modifiee:'Fiche modifiée', radiation:'Radiation',
     ar_envoye:"Accusé de réception envoyé", verification:'Vérification quinquennale',
     suppression_auto:'Suppression automatique (ancien mécanisme, retiré)', suppression_manuelle:'Fiche supprimée définitivement (action manuelle)',
     export_csv:'Export .csv', statut_alerte:"Mise à jour d'appel",
@@ -2165,6 +2172,59 @@ function tourneeStatusLabel(t){
   const done = all.filter(v=>v.resultat).length;
   return done===all.length ? 'Terminée' : `Interrompue (${done}/${all.length})`;
 }
+/* ---- Suites des visites : une intervention reste signalée jusqu'à ce qu'un agent la marque traitée,
+   même après la clôture de la tournée ---- */
+const RESULTATS_VISITE = {ras:'🟢 RAS', surveiller:'🟠 À surveiller', intervention:'🔴 Intervention', absente:'⚪ Absente', refus:'🚫 Refus'};
+function visitesRealisees(){
+  return appState.tournees.flatMap(t=>t.sousTournees.flatMap(st=>st.visites.filter(v=>v.resultat).map(v=>({t,v}))))
+    .sort((a,b)=>String(b.v.resultat.at).localeCompare(String(a.v.resultat.at)));
+}
+function interventionsATraiter(){
+  return visitesRealisees().filter(({v})=>v.resultat.code==='intervention' && !v.resultat.traitee)
+    .map(x=>({...x, e:appState.entries.find(e=>e.id===x.v.personneId)})).filter(x=>x.e && x.e.statut!=='radiee');
+}
+function resultatDetailHtml(v){
+  const x = v.resultat;
+  if(!x) return '';
+  return `${x.observation ? `<div class="meta" style="white-space:pre-wrap;">📝 ${esc(x.observation)}</div>` : ''}${x.traitee ? `<div class="meta" style="white-space:pre-wrap;">✓ Traitée le ${fmtDT(x.traitee.at)} par ${esc(x.traitee.agent)}${x.traitee.suite ? ' — '+esc(x.traitee.suite) : ''}</div>` : ''}`;
+}
+function visitesPersonneHtml(id){
+  const l = visitesRealisees().filter(({v})=>v.personneId===id);
+  if(!l.length) return '';
+  return `<h3>Visites</h3>${l.map(({t,v})=>`<div class="entry-card" style="cursor:default;">
+    <div class="name">${RESULTATS_VISITE[v.resultat.code]||esc(v.resultat.code)}</div>
+    <div class="meta">${fmtDT(v.resultat.at)} · ${esc(v.resultat.agent)}</div>
+    ${resultatDetailHtml(v)}
+    ${v.resultat.code==='intervention' && !v.resultat.traitee ? `<button class="btn btn-ghost btn-sm no-print" onclick="openTraiterIntervention('${t.id}','${id}')">✓ Marquer comme traitée</button>` : ''}
+  </div>`).join('')}`;
+}
+function trouverVisite(tourneeId, personneId){
+  const t = appState.tournees.find(x=>x.id===tourneeId);
+  return t ? t.sousTournees.flatMap(st=>st.visites).find(v=>v.personneId===personneId && v.resultat) : null;
+}
+function openTraiterIntervention(tourneeId, personneId){
+  const v = trouverVisite(tourneeId, personneId);
+  if(!v) return;
+  trOverlay(`
+    <button class="close" onclick="this.closest('.sheet-overlay').remove()">✕</button>
+    <h2>Intervention traitée</h2>
+    <p class="hint">${esc(entryName(personneId))} — visite du ${fmtDT(v.resultat.at)}</p>
+    ${v.resultat.observation ? `<p style="white-space:pre-wrap;">📝 ${esc(v.resultat.observation)}</p>` : ''}
+    <label>Suite donnée (facultatif)</label>
+    <textarea id="suiteIntervention" placeholder="ex : famille prévenue, passage du médecin"></textarea>
+    <button class="btn btn-primary" onclick="confirmTraiterIntervention('${tourneeId}','${personneId}')">Confirmer</button>
+    <button class="btn btn-ghost" onclick="this.closest('.sheet-overlay').remove()">Annuler</button>`);
+}
+async function confirmTraiterIntervention(tourneeId, personneId){
+  const v = trouverVisite(tourneeId, personneId);
+  if(!dekKey || !v || v.resultat.traitee) return;
+  v.resultat.traitee = {at: nowISO(), agent: currentUser, suite: document.getElementById('suiteIntervention').value.trim()};
+  addLog('intervention_traitee', {ficheId:personneId, tourneeId});
+  await persist();
+  document.querySelector('.sheet-overlay')?.remove();
+  toast('Intervention marquée comme traitée.');
+  if(activeTab==='accueil') renderAccueil();
+}
 function openTourneeHistoryDetail(id){
   const t = appState.tournees.find(x=>x.id===id);
   if(!t) return;
@@ -2190,8 +2250,8 @@ function openTourneeHistoryDetail(id){
           ${s.visites.map((v,vi)=>{
             const e = appState.entries.find(x=>x.id===v.personneId);
             if(!e) return '';
-            const label = v.resultat ? {ras:'🟢 RAS', surveiller:'🟠 À surveiller', intervention:'🔴 Intervention', absente:'⚪ Absente', refus:'🚫 Refus'}[v.resultat.code] : 'Non réalisée';
-            return `<div class="log-row"><span>${vi+1}. ${esc(e.prenom)} ${esc(e.nom)}</span><span>${label}</span></div>`;
+            const label = v.resultat ? RESULTATS_VISITE[v.resultat.code] : 'Non réalisée';
+            return `<div class="log-row"><span>${vi+1}. ${esc(e.prenom)} ${esc(e.nom)}</span><span>${label}</span></div>${resultatDetailHtml(v)}`;
           }).join('')}
         </div>`;
       }).join('')}
@@ -3432,7 +3492,7 @@ function effacerFiches(ids){
     const r = c.resultats[id]; r.note = '';
     if(Array.isArray(r.historique)) r.historique = r.historique.map(h=>({...h, note:''}));
   }));
-  appState.tournees.forEach(t=>t.sousTournees.forEach(st=>st.visites.forEach(v=>{ if(s.has(v.personneId) && v.resultat) v.resultat.observation = ''; })));
+  appState.tournees.forEach(t=>t.sousTournees.forEach(st=>st.visites.forEach(v=>{ if(s.has(v.personneId) && v.resultat){ v.resultat.observation = ''; if(v.resultat.traitee) v.resultat.traitee.suite = ''; } })));
   ids.forEach(id=>addLog('suppression_manuelle', {ficheId:id}));
 }
 function openEffacementModal(){
